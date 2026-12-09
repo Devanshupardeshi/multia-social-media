@@ -5,7 +5,7 @@ process.env.VERCEL = '1';
 
 import assert from 'node:assert/strict';
 
-const { rangeWindows, anchorFollowerSeries } = await import('./server.mjs');
+const { rangeWindows, anchorFollowerSeries, followerReportingWindows } = await import('./server.mjs');
 
 const DAY = 86400;
 const sec = (iso) => Math.floor(Date.parse(`${iso}T00:00:00Z`) / 1000);
@@ -139,3 +139,40 @@ console.log('rangeWindows: all checks passed');
 }
 
 console.log('anchorFollowerSeries: all checks passed');
+
+// --- followerReportingWindows -------------------------------------------------------------
+// Meta returns 0 (not an error) for follower movement older than it keeps - about a year.
+// Shapes below mirror a live account in Dec 2026: nothing reported before 2025-12-03.
+{
+  const day = (date, value) => ({ date, value });
+  const daily = [day('2025-06-10', 0), day('2025-09-01', 0), day('2025-12-03', 4), day('2026-03-01', 2), day('2026-12-01', 1)];
+  const months = rangeWindows(sec('2024-12-11'), endOf('2026-12-09')).windows;
+
+  // 12. "All available" over two years: everything before the reporting start is dropped.
+  const all = followerReportingWindows(daily, months);
+  assert.equal(all.reportedFrom, '2025-12-03');
+  assert.equal(all.windows[0].key, '2025-12', 'chart starts in the month reporting begins - no flat invented history');
+  assert.ok(all.windows.every((w) => w.endDate >= '2025-12-03'));
+  assert.equal(all.windows[all.windows.length - 1].key, '2026-12', 'runs to today');
+
+  // 13. A range that ends before Meta's reporting starts is refused with the reason, not
+  //     charted as zero movement.
+  const old = followerReportingWindows(daily, rangeWindows(sec('2025-06-01'), endOf('2025-08-31')).windows);
+  assert.deepEqual(old.windows, []);
+  assert.equal(old.reportedFrom, '2025-12-03');
+  assert.match(old.reason, /only reports follower movement for this account from Dec 3, 2025/);
+
+  // 14. A range fully inside reporting keeps every window.
+  const recent = rangeWindows(sec('2026-03-01'), endOf('2026-03-31')).windows;
+  assert.equal(followerReportingWindows(daily, recent).windows.length, recent.length);
+
+  // 15. No movement reported at all: a clear reason, no windows.
+  const none = followerReportingWindows([day('2026-01-01', 0)], recent);
+  assert.equal(none.reportedFrom, null);
+  assert.match(none.reason, /reported no follower movement/);
+
+  // 16. The order Meta returns rows in doesn't matter.
+  assert.equal(followerReportingWindows([...daily].reverse(), months).reportedFrom, '2025-12-03');
+}
+
+console.log('followerReportingWindows: all checks passed');

@@ -1950,6 +1950,35 @@ export function anchorFollowerSeries(series, currentFollowers, tailNet = 0) {
   return { endFollowers, startFollowers: running };
 }
 
+// Meta keeps follower movement for about a year (seen on live accounts: Dec 2025 onward in
+// Dec 2026) and returns 0 - not an error - for older days. follower_count is fetched from
+// the range start through today, so the first day with any new followers is where Meta's
+// reporting starts, even when that lies after this range. Returns the windows still worth
+// charting, or why there are none.
+export function followerReportingWindows(dailyGained, windows) {
+  const reportedFrom = dailyGained
+    .filter((point) => toNumber(point.value, 0) > 0)
+    .map((point) => point.date)
+    .sort()[0] || null;
+  if (!reportedFrom) {
+    return { reportedFrom: null, windows: [], reason: 'Instagram reported no follower movement for this account from the start of this range to today.' };
+  }
+  const kept = windows.filter((window) => window.endDate >= reportedFrom);
+  if (!kept.length) {
+    return {
+      reportedFrom,
+      windows: [],
+      reason: `Instagram only reports follower movement for this account from ${readableDay(reportedFrom)}, and this range ends before that.`
+    };
+  }
+  return { reportedFrom, windows: kept, reason: '' };
+}
+
+function readableDay(key) {
+  return new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
+    .format(new Date(`${key}T00:00:00Z`));
+}
+
 // Total unfollows over one window. Meta answers this for any span in a single
 // total_value call, so a whole-period total costs one call, not one per bucket.
 async function unfollowsFor(id, { since, until }, activeConfig) {
@@ -1985,12 +2014,19 @@ async function fetchRangeFollowers(activeConfig, account, { since, until }) {
     return { available: false, granularity, series: [], reason: 'Meta returned no follower_count rows for this date range.' };
   }
 
+  // Weeks or months before Meta's follower reporting starts are dropped, not charted as a
+  // flat line: walking today's count back through them would invent a history.
+  const reporting = followerReportingWindows(dailyGained, windows);
+  if (!reporting.windows.length) {
+    return { available: false, granularity, series: [], reportedFrom: reporting.reportedFrom, reason: reporting.reason };
+  }
+
   const gainedBetween = (startDate, endDate) => dailyGained
     .filter((point) => point.date >= startDate && point.date <= endDate)
     .reduce((sum, point) => sum + toNumber(point.value, 0), 0);
 
   let lostFailures = 0;
-  const buckets = await mapLimit(windows, 4, async (window) => {
+  const buckets = await mapLimit(reporting.windows, 4, async (window) => {
     let lost = 0;
     try {
       lost = await unfollowsFor(id, { since: window.since, until: window.until }, activeConfig);
@@ -2046,6 +2082,9 @@ async function fetchRangeFollowers(activeConfig, account, { since, until }) {
     currentFollowers,
     // False when Meta declined an unfollow call, so "lost" is understated for that span.
     lostComplete: lostFailures === 0 && tailKnown,
+    // First day Meta reported any follower movement; later than the requested start when
+    // the range reaches back past what Meta keeps.
+    reportedFrom: reporting.reportedFrom,
     estimatedTotals: true
   };
 }

@@ -74,6 +74,7 @@ const els = {
   engagementChart: document.querySelector('#engagement-chart'),
   reachChart: document.querySelector('#reach-chart'),
   reachTitle: document.querySelector('#reach-title'),
+  trendTitle: document.querySelector('#trend-title'),
   reachRangeTrigger: document.querySelector('#reach-range-trigger'),
   reachRangeLabel: document.querySelector('#reach-range-label'),
   reachCalendar: document.querySelector('#reach-calendar'),
@@ -140,6 +141,125 @@ const EYE_OFF_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 
 // Instagram rejects insight windows older than ~2 years; the server clamps to the same floor.
 const RANGE_FLOOR_DAYS = 728;
+
+// "All available" = from the account's first post to today. Only ~90 days are preloaded,
+// so anything longer is fetched on demand (bucketed weekly or monthly by the server).
+// Instagram keeps account insights for about two years, so an older account starts at that
+// limit instead and `limited` says so. If not every post was loaded, the first post isn't
+// known, so the limit is used then too.
+function allAvailableRange() {
+  const today = startOfDay(new Date());
+  const floor = new Date(today);
+  floor.setDate(today.getDate() - RANGE_FLOOR_DAYS);
+  const times = (state.data?.content || [])
+    .map((item) => new Date(item.timestamp).getTime())
+    .filter((time) => Number.isFinite(time));
+  const allPostsLoaded = times.length > 0 && !state.data?.diagnostics?.hasMore;
+  const firstPost = allPostsLoaded ? startOfDay(new Date(Math.min(...times))) : null;
+  const start = firstPost && firstPost > floor ? firstPost : floor;
+  return {
+    start: dayKey(start),
+    end: dayKey(today),
+    firstPost: firstPost ? dayKey(firstPost) : '',
+    limited: !firstPost || firstPost <= floor
+  };
+}
+
+// The unset range for a panel: everything since the account started on a live account.
+// Demo mode has no history to fetch, so it keeps the loaded series.
+function allAvailableDates() {
+  if (state.data?.mode !== 'graph-api') return null;
+  const range = allAvailableRange();
+  return { start: parseKey(range.start), end: parseKey(range.end) };
+}
+
+function allAvailableNote() {
+  if (state.data?.mode !== 'graph-api') return '';
+  const range = allAvailableRange();
+  return range.limited
+    ? ` Instagram keeps account insights for about 2 years, so "All available" starts on ${longDate(range.start)}.`
+    : ` "All available" starts from the first post on ${longDate(range.start)}.`;
+}
+
+function longDate(key) {
+  return new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short', year: 'numeric' }).format(parseKey(key));
+}
+
+// One day: "Mar 3" this year, "Mar 3, 2025" otherwise.
+function dayLabel(key) {
+  const text = String(key || '');
+  return text.startsWith(String(new Date().getFullYear())) ? shortDate(text) : longDate(text);
+}
+
+// "Mar 1 - May 31" within this year; with years whenever the span isn't entirely this year,
+// so a year-long range never reads like nine days ("Dec 1, 2025 - Dec 9, 2026"). Month keys
+// ("2025-03") already carry their year.
+function spanLabel(startKey, endKey) {
+  const start = String(startKey || '');
+  const end = String(endKey || '');
+  if (!start || !end || start === end) return shortDate(start || end);
+  if (/^\d{4}-\d{2}$/.test(start) || /^\d{4}-\d{2}$/.test(end)) return `${shortDate(start)} - ${shortDate(end)}`;
+  const thisYear = String(new Date().getFullYear());
+  const [y1, y2] = [start.slice(0, 4), end.slice(0, 4)];
+  if (y1 === y2 && y1 === thisYear) return `${shortDate(start)} - ${shortDate(end)}`;
+  if (y1 === y2) return `${shortDate(start)} - ${shortDate(end)}, ${y2}`;
+  return `${shortDate(start)}, ${y1} - ${shortDate(end)}, ${y2}`;
+}
+
+// day / week / month for a resolved range - preloaded data is always daily.
+function rangeUnit(resolved) {
+  return resolved?.local ? 'day' : (resolved?.granularity || 'day');
+}
+
+const UNIT_ADJECTIVE = { day: 'Daily', week: 'Weekly', month: 'Monthly' };
+
+// Meta keeps each account metric for a different time - on live accounts in Dec 2026, reach
+// went back the full 2 years but views and interactions only to Aug 2025 and accounts
+// engaged to May 2026 - and returns 0, not an error, for what it no longer holds. In a
+// fetched range, a metric's reporting starts at its first bucket with a value. An earlier
+// bucket that still had reach was active, so its 0 means "not reported", not "none".
+const COVERAGE_METRICS = [
+  ['views', 'views'],
+  ['interactions', 'interactions'],
+  ['accountsEngaged', 'accounts engaged'],
+  ['profileViews', 'profile views']
+];
+
+function metricCoverage(points, isLocal = false) {
+  const coverage = {};
+  if (isLocal || !points?.length) return coverage;
+  const active = (point) => metricNumber(point.metrics?.reach, 0) > 0;
+  for (const [key, label] of COVERAGE_METRICS) {
+    const found = points.findIndex((point) => metricNumber(point.metrics?.[key], 0) > 0);
+    const from = found === -1 ? points.length : found;
+    if (from === 0 || !points.slice(0, from).some(active)) continue; // reported throughout, or real zeros
+    coverage[key] = { label, from, fromKey: found === -1 ? '' : points[found].key };
+  }
+  return coverage;
+}
+
+function isUnreported(coverage, key, index, point) {
+  const entry = coverage[key];
+  return Boolean(entry && index < entry.from && metricNumber(point.metrics?.reach, 0) > 0);
+}
+
+function bucketStartLabel(key) {
+  return /^\d{4}-\d{2}$/.test(key) ? reachMonthLabel(key) : longDate(key);
+}
+
+// "Instagram only reports views and interactions from Aug 2025 for this account, ..."
+function coverageNote(coverage, keys) {
+  const groups = new Map();
+  for (const key of keys) {
+    const entry = coverage[key];
+    if (!entry) continue;
+    const when = entry.fromKey ? `from ${bucketStartLabel(entry.fromKey)}` : 'for any of this period';
+    groups.set(when, [...(groups.get(when) || []), entry.label]);
+  }
+  if (!groups.size) return '';
+  const parts = [...groups].map(([when, labels]) => `${labels.join(' and ')} ${when}`);
+  return ` Instagram only reports ${parts.join('; ')} for this account, so earlier periods are marked "Not reported" rather than shown as 0.`;
+}
 
 const RANGE_PANELS = {
   performance: {
@@ -335,7 +455,7 @@ function rangeChipLabel(range) {
   if (!range) return 'Not set';
   return range.start === range.end
     ? shortDate(range.start)
-    : `${shortDate(range.start)} - ${shortDate(range.end)}`;
+    : spanLabel(range.start, range.end);
 }
 
 function renderRangeCalendar() {
@@ -456,7 +576,7 @@ function normalizedRange(range) {
 }
 
 function rangeSpanLabel(range) {
-  return range ? `${shortDate(range.start)} - ${shortDate(range.end)}` : '';
+  return range ? spanLabel(range.start, range.end) : '';
 }
 
 // True when the locally cached series already spans this range, so no network call is
@@ -550,8 +670,11 @@ function compareDeltaRow(primary, compare, metrics, primaryRange, compareRange) 
     const a = sum(primary, read);
     const b = sum(compare, read);
     const pct = b === 0 ? null : ((a - b) / Math.abs(b)) * 100;
-    const cls = a === b ? 'flat' : (a > b ? 'up' : 'down');
-    const pctText = pct === null ? 'n/a' : `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
+    // A total that Meta only partly reported isn't comparable - no percentage for it.
+    const cls = metric.partial || a === b ? 'flat' : (a > b ? 'up' : 'down');
+    const pctText = metric.partial
+      ? 'not fully reported'
+      : (pct === null ? 'n/a' : `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`);
     return `
       <div class="cmp-cell ${cls}">
         <span class="cmp-metric">${escapeHtml(metric.label)}</span>
@@ -1444,6 +1567,15 @@ async function refreshNow(silent = false, force = true) {
     // Only a button click or the scheduled poll forces a fresh sync (force=1).
     // A plain page load reads the last data without re-syncing.
     const data = await fetchJson(withAccount(`/api/instagram?all=1&limit=1000${force ? '&force=1' : ''}`));
+    // A sync brings fresh numbers, so drop fetched ranges that run to today and let "All
+    // available" ask again. The server still answers from its own 30-minute cache, so a
+    // short refresh interval can't turn into a full-history Graph crawl every minute.
+    if (force) {
+      const suffix = `:${dayKey(new Date())}`;
+      for (const key of [...state.rangeData.keys()]) {
+        if (key.endsWith(suffix)) state.rangeData.delete(key);
+      }
+    }
     updateData(data);
     updateLiveBadge(data.mode === 'graph-api' ? 'connected' : 'demo', data.mode === 'graph-api' ? 'Live' : 'Demo live');
   } catch (error) {
@@ -1741,7 +1873,7 @@ function renderLegacyTrendChart(content) {
   const metric = state.chartMetric;
   const metricName = metricTitle(metric);
   const trend = buildTrendFromContent(content, metric);
-  setPanelDates(els.trendChart, trend.length ? `${shortDate(trend[0].key)} – ${shortDate(trend[trend.length - 1].key)}` : '');
+  setPanelDates(els.trendChart, trend.length ? spanLabel(trend[0].key, trend[trend.length - 1].key) : '');
   const maxValue = Math.max(1, ...trend.map((item) => item.value));
   const scaleRatio = (value) => {
     const safe = Math.max(0, value);
@@ -1856,7 +1988,9 @@ function renderTrendChart(content) {
   }
 
   const points = resolved.points;
-  setPanelDates(els.trendChart, points.length ? `${shortDate(points[0].key)} - ${shortDate(points[points.length - 1].key)}` : '');
+  const unit = rangeUnit(resolved);
+  if (els.trendTitle) els.trendTitle.textContent = `${UNIT_ADJECTIVE[unit]} account performance`;
+  setPanelDates(els.trendChart, points.length ? spanLabel(points[0].key, points[points.length - 1].key) : '');
 
   if (!points.length || !points.some((point) => trendMetricConfigs().some((metric) => metricValue(point, metric.key) > 0))) {
     els.trendChart.innerHTML = '<div class="chart-empty">No account performance in this date range</div>';
@@ -1865,7 +1999,11 @@ function renderTrendChart(content) {
 
   if (resolvedCompare && resolvedCompare.points.length) {
     const active = trendMetricConfigs().find((entry) => entry.key === state.chartMetric) || trendMetricConfigs()[0];
-    els.trendChart.innerHTML = compareDeltaRow(points, resolvedCompare.points, trendMetricConfigs(), primaryRange, compareRange)
+    const coverageA = metricCoverage(points, resolved.local);
+    const coverageB = metricCoverage(resolvedCompare.points, resolvedCompare.local);
+    const compared = trendMetricConfigs().map((metric) => ({ ...metric, partial: Boolean(coverageA[metric.key] || coverageB[metric.key]) }));
+    const partialNote = coverageNote({ ...coverageB, ...coverageA }, compared.filter((m) => m.partial).map((m) => m.key));
+    els.trendChart.innerHTML = compareDeltaRow(points, resolvedCompare.points, compared, primaryRange, compareRange)
       + renderComparisonBars(points, resolvedCompare.points, {
         read: (point) => metricValue(point, active.key),
         metricLabel: active.label,
@@ -1873,7 +2011,7 @@ function renderTrendChart(content) {
         compareLabel: rangeSpanLabel(compareRange),
         ariaLabel: `${active.label}: range A against range B`,
         source: source.source,
-        note: `Comparing ${rangeSpanLabel(primaryRange)} against ${rangeSpanLabel(compareRange)}, aligned bucket by bucket.${granularityNote(resolved)}${granularityNote(resolvedCompare)}`
+        note: `Comparing ${rangeSpanLabel(primaryRange)} against ${rangeSpanLabel(compareRange)}, aligned bucket by bucket.${granularityNote(resolved)}${granularityNote(resolvedCompare)}${partialNote}`
       });
     return;
   }
@@ -1891,7 +2029,11 @@ function renderTrendChart(content) {
   const gap = Math.max(1.5, Math.min(4, groupWidth * 0.08));
   const barWidth = Math.max(2, (groupWidth - gap * (metrics.length - 1)) / metrics.length);
 
+  const coverage = metricCoverage(points, resolved.local);
+  const unreportedKeys = (point, index) => metrics.map((m) => m.key).filter((key) => isUnreported(coverage, key, index, point));
   const bars = points.flatMap((point, dayIndex) => metrics.map((metric, metricIndex) => {
+    // No bar at all where Meta reported nothing - a 0-height bar would read as "none".
+    if (isUnreported(coverage, metric.key, dayIndex, point)) return '';
     const value = metricValue(point, metric.key);
     const barHeight = Math.max(value > 0 ? 2 : 0, (value / maxValue) * innerHeight);
     const x = padding.left + dayIndex * slot + (slot - groupWidth) / 2 + metricIndex * (barWidth + gap);
@@ -1901,10 +2043,12 @@ function renderTrendChart(content) {
     if (metric.key !== activeMetric) classes.push('muted');
     return `<rect class="${classes.join(' ')}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${barHeight.toFixed(1)}" rx="3" role="button" tabindex="0" aria-label="${escapeAttribute(`${point.label}: ${formatNumber(value)} ${metric.label.toLowerCase()}`)}" ${insightAttrs({
       id: `trend-${metric.key}-${point.key}`,
-      title: `${metric.label} on ${point.label}`,
-      subtitle: source.subtitle,
-      source: source.source,
-      metrics: trendInsightMetrics(point, metric.key)
+      title: `${metric.label} ${unit === 'day' ? 'on' : 'in'} ${point.label}`,
+      subtitle: resolved.local ? source.subtitle : `Account activity in this ${unit}`,
+      source: resolved.local
+        ? source.source
+        : `Graph API /insights metric_type=total_value over each ${unit}, fetched on demand. Each value is Meta's own total for that ${unit}, not days added up.`,
+      metrics: trendInsightMetrics(point, metric.key, unreportedKeys(point, dayIndex))
     })}></rect>`;
   })).join('');
 
@@ -1925,15 +2069,24 @@ function renderTrendChart(content) {
     <div class="chart-legend">
       ${metrics.map((metric) => `<span><i class="legend-bar ${metric.key}"></i>${escapeHtml(metric.label)}</span>`).join('')}
     </div>
-    <svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Daily account views, reach and interactions">
+    <svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeAttribute(`${UNIT_ADJECTIVE[unit]} account views, reach and interactions`)}">
       ${gridLines}
       ${bars}
       ${labels}
-      <text class="chart-axis-label" x="${padding.left + innerWidth / 2}" y="${height - 1}" text-anchor="middle">Day</text>
+      <text class="chart-axis-label" x="${padding.left + innerWidth / 2}" y="${height - 1}" text-anchor="middle">${escapeHtml(unit[0].toUpperCase() + unit.slice(1))}</text>
       <text class="chart-axis-label" x="16" y="${padding.top + innerHeight / 2}" text-anchor="middle" transform="rotate(-90 16 ${padding.top + innerHeight / 2})">Account metrics</text>
     </svg>
-    <p class="chart-note">${escapeHtml(source.note + granularityNote(resolved))}</p>
+    <p class="chart-note">${escapeHtml(rangeNote(resolved, source.note, unit, !state.performanceRange) + coverageNote(coverage, metrics.map((m) => m.key)))}</p>
   `;
+}
+
+// The note under a chart. Preloaded data keeps its own wording; a fetched range says what
+// each bar is. On "All available" it also says where the history starts and why.
+function rangeNote(resolved, localNote, unit, isAllAvailable) {
+  const base = resolved.local
+    ? localNote
+    : `Instagram account totals for each ${unit}, fetched live from the Graph API.`;
+  return base + (isAllAvailable ? allAvailableNote() : '');
 }
 
 function trendMetricConfigs() {
@@ -2055,12 +2208,11 @@ function pointDateBounds(points) {
 }
 
 function activePerformanceRange(points) {
-  const bounds = pointDateBounds(points);
-  if (!bounds) return null;
   if (state.performanceRange?.start && state.performanceRange?.end) {
     return { start: startOfDay(parseKey(state.performanceRange.start)), end: startOfDay(parseKey(state.performanceRange.end)) };
   }
-  return { start: bounds.min, end: bounds.max };
+  const bounds = pointDateBounds(points);
+  return allAvailableDates() || (bounds && { start: bounds.min, end: bounds.max });
 }
 
 function updatePerformanceRangeLabel(range) {
@@ -2070,7 +2222,7 @@ function updatePerformanceRangeLabel(range) {
     return;
   }
   els.performanceRangeLabel.textContent = withCompareSuffix(state.performanceRange?.start
-    ? `${shortDate(dayKey(range.start))} - ${shortDate(dayKey(range.end))}`
+    ? spanLabel(dayKey(range.start), dayKey(range.end))
     : 'All available', state.performanceCompareRange);
 }
 
@@ -2078,10 +2230,10 @@ function metricValue(point, metric) {
   return metricNumber(point.metrics?.[metric], 0);
 }
 
-function trendInsightMetrics(point, activeMetric) {
+function trendInsightMetrics(point, activeMetric, unreported = []) {
   const metrics = trendMetricConfigs().map((metric) => ({
     label: metric.label,
-    value: formatNumber(metricValue(point, metric.key))
+    value: unreported.includes(metric.key) ? 'Not reported' : formatNumber(metricValue(point, metric.key))
   }));
   const extraMetrics = [
     ['Likes', point.metrics?.likes],
@@ -2210,7 +2362,7 @@ function updateReachRangeLabel(range) {
     return;
   }
   els.reachRangeLabel.textContent = state.reachRange?.start
-    ? `${shortDate(dayKey(range.start))} – ${shortDate(dayKey(range.end))}`
+    ? spanLabel(dayKey(range.start), dayKey(range.end))
     : 'Last 30 days';
 }
 
@@ -2343,12 +2495,11 @@ function reachPointBounds(points) {
 }
 
 function activeAccountReachRange(points) {
-  const bounds = reachPointBounds(points);
-  if (!bounds) return null;
   if (state.reachRange?.start && state.reachRange?.end) {
     return { start: startOfDay(parseKey(state.reachRange.start)), end: startOfDay(parseKey(state.reachRange.end)) };
   }
-  return { start: bounds.min, end: bounds.max };
+  const bounds = reachPointBounds(points);
+  return allAvailableDates() || (bounds && { start: bounds.min, end: bounds.max });
 }
 
 function buildAccountDailyReach(points, range) {
@@ -2496,7 +2647,7 @@ function updateAccountReachRangeLabel(range) {
     return;
   }
   els.reachRangeLabel.textContent = withCompareSuffix(state.reachRange?.start
-    ? `${shortDate(dayKey(range.start))} - ${shortDate(dayKey(range.end))}`
+    ? spanLabel(dayKey(range.start), dayKey(range.end))
     : 'All available', state.reachCompareRange);
 }
 
@@ -2560,14 +2711,18 @@ function renderAccountDailyReachChart(content) {
     return;
   }
 
+  // A long range comes back in weekly or monthly buckets - each one's reach is Meta's own
+  // unique total for that bucket, never daily reach added up.
+  const unit = rangeUnit(resolved);
+  if (els.reachTitle) els.reachTitle.textContent = `Reach by ${unit}`;
   renderAccountReachBars(buckets, {
-    mode: 'day',
-    legend: source.legend,
-    note: source.note + granularityNote(resolved),
+    mode: unit,
+    legend: resolved.local ? source.legend : `Account reach by ${unit}`,
+    note: rangeNote(resolved, source.note, unit, !state.reachRange),
     source: source.source,
     sourceType: source.type,
-    axisLabel: 'Day',
-    ariaLabel: 'Reach by day',
+    axisLabel: unit[0].toUpperCase() + unit.slice(1),
+    ariaLabel: `Reach by ${unit}`,
     maxBarWidth: 30,
     labelCount: 8
   });
@@ -2693,7 +2848,7 @@ function formatRangeLabel(content) {
   if (!times.length) return '';
   const min = dayKey(new Date(Math.min(...times)));
   const max = dayKey(new Date(Math.max(...times)));
-  return min === max ? shortDate(min) : `${shortDate(min)} – ${shortDate(max)}`;
+  return spanLabel(min, max);
 }
 
 // Write a date-range caption into the panel that holds the given chart body.
@@ -3215,6 +3370,9 @@ function renderAccountInsights() {
   let windowLabel = selectedLabel;
   let compareTotals = null;
   let compareLabel = '';
+  // Which metrics Meta only partly reported in each fetched range (see metricCoverage).
+  let coverageA = {};
+  let coverageB = {};
 
   // A custom range is fetched from Instagram on Apply, not pre-loaded like the presets.
   if (customRange) {
@@ -3226,6 +3384,7 @@ function renderAccountInsights() {
     totals = rangeTotalsToWindowShape(entry.payload.totals);
     follow = entry.payload.reachByFollowType || {};
     windowLabel = rangeSpanLabel(customRange);
+    coverageA = metricCoverage(entry.payload.series);
   }
   if (compareRange) {
     const entry = requestRangeData('performance', compareRange, renderAccountInsights);
@@ -3235,7 +3394,9 @@ function renderAccountInsights() {
     }
     compareTotals = rangeTotalsToWindowShape(entry.payload.totals);
     compareLabel = rangeSpanLabel(compareRange);
+    coverageB = metricCoverage(entry.payload.series);
   }
+  const coverageKey = { views: 'views', total_interactions: 'interactions', accounts_engaged: 'accountsEngaged', profile_views: 'profileViews' };
 
   const tiles = [
     ['Views', 'views'],
@@ -3252,10 +3413,19 @@ function renderAccountInsights() {
   const tileHtml = tiles.length
     ? `${compareHead}<div class="ai-tiles">${tiles.map(([label, key]) => {
         const value = totals[key];
-        const delta = compareTotals ? deltaBadge(value, compareTotals[key]) : '';
-        return `<div class="ai-tile"><span>${escapeHtml(label)}</span><strong>${compactNumber(value)}</strong><small>${formatNumber(value)}</small>${delta}</div>`;
+        const gapA = coverageA[coverageKey[key]];
+        const partial = Boolean(gapA || coverageB[coverageKey[key]]);
+        // A total Meta never reported for this range is unknown, not 0.
+        const main = gapA && !gapA.fromKey ? '—' : compactNumber(value);
+        const small = gapA
+          ? (gapA.fromKey ? `reported from ${bucketStartLabel(gapA.fromKey)} only` : 'not reported for this range')
+          : formatNumber(value);
+        const delta = !compareTotals ? '' : (partial ? '<em class="delta-badge flat">not fully reported</em>' : deltaBadge(value, compareTotals[key]));
+        return `<div class="ai-tile"><span>${escapeHtml(label)}</span><strong>${escapeHtml(main)}</strong><small>${escapeHtml(small)}</small>${delta}</div>`;
       }).join('')}</div>`
     : '<p class="gx-missing">No windowed totals returned for this account.</p>';
+  const gapNote = coverageNote({ ...coverageB, ...coverageA }, Object.values(coverageKey));
+  const coverageHtml = gapNote ? `<p class="panel-footnote">${escapeHtml(gapNote.trim())}</p>` : '';
 
   const followers = metricNumber(follow.FOLLOWER, 0);
   const nonFollowers = metricNumber(follow.NON_FOLLOWER, 0);
@@ -3274,7 +3444,7 @@ function renderAccountInsights() {
       </div>`
     : '';
 
-  els.accountInsights.innerHTML = `${tileHtml}${splitHtml}${note}`;
+  els.accountInsights.innerHTML = `${tileHtml}${splitHtml}${coverageHtml}${note}`;
 }
 
 function renderLegacyFollowerGrowth() {
@@ -3419,8 +3589,8 @@ function followerCompareCells(a, b) {
 }
 
 function followerRangeCard(tag, summary, incomplete) {
-  const endLabel = summary.endDate ? shortDate(summary.endDate) : '';
-  const startLabel = summary.startDate ? shortDate(summary.startDate) : '';
+  const endLabel = summary.endDate ? dayLabel(summary.endDate) : '';
+  const startLabel = summary.startDate ? dayLabel(summary.startDate) : '';
   return `
     <div class="fg-range-card">
       <span class="fg-range-tag">${escapeHtml(tag)} · ${escapeHtml(startLabel)} - ${escapeHtml(endLabel)}</span>
@@ -3457,11 +3627,12 @@ function renderFollowerGrowth() {
   }
 
   const series = resolved.points;
-  const stats = followerRangeStats(series);
+  const unit = rangeUnit(resolved);
+  const stats = followerRangeStats(series, unit);
   const summary = followerRangeSummary(series);
   const lastPoint = series[series.length - 1] || null;
   const rangeLabel = summary
-    ? `${shortDate(summary.startDate)} - ${shortDate(summary.endDate)}`
+    ? spanLabel(summary.startDate, summary.endDate)
     : 'No range';
   const lostIncomplete = resolved.payload?.lostComplete === false;
 
@@ -3471,16 +3642,23 @@ function renderFollowerGrowth() {
   };
 
   const chart = trend.available && series.length >= 2
-    ? renderFollowerMovementChart(series)
+    ? renderFollowerMovementChart(series, unit)
     : `<p class="panel-footnote">${escapeHtml(trend.reason || 'Follower movement chart needs daily Graph API follower rows.')}</p>`;
 
-  const footnote = `<p class="panel-footnote">Graph API provides daily new followers and aggregate follow/unfollow counts. It does not reveal individual users. Instagram never returns a historical follower total, so each total here is today's count walked back through daily net movement.${lostIncomplete ? ' Instagram declined part of the unfollow data for this range, so "lost" is understated.' : ''}</p>`;
+  const bucketNote = unit === 'day' ? '' : ` Each bar is one ${unit}.`;
+  // The server drops periods before Meta's follower reporting starts; say so when it did.
+  const reportedFrom = resolved.payload?.reportedFrom || '';
+  const trimmed = reportedFrom && reportedFrom > (resolved.payload?.requested?.since || '');
+  const startNote = trimmed
+    ? ` Instagram only reports follower movement for this account from ${longDate(reportedFrom)}, so the chart starts there.`
+    : (!state.followerRange ? allAvailableNote() : '');
+  const footnote = `<p class="panel-footnote">Graph API provides daily new followers and aggregate follow/unfollow counts. It does not reveal individual users. Instagram never returns a historical follower total, so each total here is today's count walked back through daily net movement.${bucketNote}${lostIncomplete ? ' Instagram declined part of the unfollow data for this range, so "lost" is understated.' : ''}${escapeHtml(startNote)}</p>`;
 
   // Comparison view: two ranges side by side, each anchored to its own end date.
   const compareSummary = resolvedCompare ? followerRangeSummary(resolvedCompare.points) : null;
   if (compareSummary && summary) {
     const compareChart = resolvedCompare.points.length >= 2
-      ? renderFollowerMovementChart(resolvedCompare.points)
+      ? renderFollowerMovementChart(resolvedCompare.points, rangeUnit(resolvedCompare))
       : '<p class="panel-footnote">Not enough buckets to chart this range.</p>';
     els.followerGrowth.innerHTML = `
       <div class="fg-range-grid">
@@ -3493,7 +3671,7 @@ function renderFollowerGrowth() {
       <div class="fg-spark">
         <p class="fg-chart-tag">Range A · ${escapeHtml(rangeLabel)}</p>
         ${chart}
-        <p class="fg-chart-tag">Range B · ${escapeHtml(`${shortDate(compareSummary.startDate)} - ${shortDate(compareSummary.endDate)}`)}</p>
+        <p class="fg-chart-tag">Range B · ${escapeHtml(spanLabel(compareSummary.startDate, compareSummary.endDate))}</p>
         ${compareChart}
       </div>
       ${footnote}
@@ -3504,7 +3682,7 @@ function renderFollowerGrowth() {
   // Single range: name the end date whenever it is not today, so the headline total is
   // never mistaken for the live follower count.
   const endsToday = !summary || summary.endDate === dayKey(new Date());
-  const heroLabel = endsToday ? 'Current followers' : `Followers on ${shortDate(summary.endDate)}`;
+  const heroLabel = endsToday ? 'Current followers' : `Followers on ${dayLabel(summary.endDate)}`;
   const heroValue = endsToday || summary.endFollowers === null ? account.followers : summary.endFollowers;
   const heroExact = endsToday
     ? `${formatNumber(account.followers)} total - ${formatNumber(account.follows)} following`
@@ -3518,8 +3696,8 @@ function renderFollowerGrowth() {
         <span class="fg-exact">${escapeHtml(heroExact)}</span>
       </div>
       <div class="fg-nets">
-        ${chip('Net latest day', stats.dayNet, lastPoint ? shortDate(lastPoint.date) : '')}
-        ${chip('Net 7 days', stats.weekNet, `${formatNumber(stats.gainedWeek)} gained / ${formatNumber(stats.lostWeek)} lost`)}
+        ${chip(`Net latest ${unit}`, stats.dayNet, lastPoint ? bucketLabel(lastPoint) : '')}
+        ${chip(`Net last ${RECENT_BUCKETS[unit]} ${unit}s`, stats.weekNet, `${formatNumber(stats.gainedWeek)} gained / ${formatNumber(stats.lostWeek)} lost`)}
         ${chip('Net range', stats.rangeNet, rangeLabel)}
       </div>
     </div>
@@ -3533,7 +3711,14 @@ function renderFollowerGrowth() {
   `;
 }
 
-function renderFollowerMovementChart(series) {
+// A bucket's display label: fetched buckets carry their own ("Wk of Mar 3", "Mar 2025");
+// preloaded daily points are labelled from their date.
+function bucketLabel(point) {
+  return point.label || shortDate(point.date || point.key);
+}
+
+function renderFollowerMovementChart(series, unit = 'day') {
+  const on = unit === 'day' ? 'on' : 'in';
   const width = 760;
   const height = 188;
   const padding = { top: 18, right: 16, bottom: 30, left: 44 };
@@ -3554,20 +3739,20 @@ function renderFollowerMovementChart(series) {
     const x = padding.left + index * slot + (slot - barWidth) / 2;
     const gainedHeight = Math.max(point.gained > 0 ? 1 : 0, (metricNumber(point.gained, 0) / maxMovement) * (barZoneHeight / 2 - 4));
     const lostHeight = Math.max(point.lost > 0 ? 1 : 0, (metricNumber(point.lost, 0) / maxMovement) * (barZoneHeight / 2 - 4));
-    const label = `${shortDate(point.date)}: ${formatNumber(point.gained)} gained, ${formatNumber(point.lost)} lost, ${signedCompact(point.net)} net`;
+    const label = `${bucketLabel(point)}: ${formatNumber(point.gained)} gained, ${formatNumber(point.lost)} lost, ${signedCompact(point.net)} net`;
     const metrics = followerPointMetrics(point);
     return `
-      <rect class="fg-bar gained chart-click" x="${x.toFixed(1)}" y="${(mid - gainedHeight).toFixed(1)}" width="${barWidth.toFixed(1)}" height="${gainedHeight.toFixed(1)}" rx="2" role="button" tabindex="0" aria-label="${escapeAttribute(`${shortDate(point.date)}: ${formatNumber(point.gained)} followers gained`)}" ${insightAttrs({
+      <rect class="fg-bar gained chart-click" x="${x.toFixed(1)}" y="${(mid - gainedHeight).toFixed(1)}" width="${barWidth.toFixed(1)}" height="${gainedHeight.toFixed(1)}" rx="2" role="button" tabindex="0" aria-label="${escapeAttribute(`${bucketLabel(point)}: ${formatNumber(point.gained)} followers gained`)}" ${insightAttrs({
         id: `followers-gained-${point.date}`,
-        title: `Followers gained on ${shortDate(point.date)}`,
-        subtitle: 'Daily Graph API follower movement',
+        title: `Followers gained ${on} ${bucketLabel(point)}`,
+        subtitle: `${UNIT_ADJECTIVE[unit]} Graph API follower movement`,
         source: 'Graph API follower_count period=day time_series. Lost/unfollowed count comes from follows_and_unfollows follow_type breakdown.',
         metrics
       })}><title>${escapeHtml(label)}</title></rect>
-      <rect class="fg-bar lost chart-click" x="${x.toFixed(1)}" y="${mid.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${lostHeight.toFixed(1)}" rx="2" role="button" tabindex="0" aria-label="${escapeAttribute(`${shortDate(point.date)}: ${formatNumber(point.lost)} followers lost`)}" ${insightAttrs({
+      <rect class="fg-bar lost chart-click" x="${x.toFixed(1)}" y="${mid.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${lostHeight.toFixed(1)}" rx="2" role="button" tabindex="0" aria-label="${escapeAttribute(`${bucketLabel(point)}: ${formatNumber(point.lost)} followers lost`)}" ${insightAttrs({
         id: `followers-lost-${point.date}`,
-        title: `Followers lost on ${shortDate(point.date)}`,
-        subtitle: 'Daily Graph API follower movement',
+        title: `Followers lost ${on} ${bucketLabel(point)}`,
+        subtitle: `${UNIT_ADJECTIVE[unit]} Graph API follower movement`,
         source: 'Graph API follows_and_unfollows period=day total_value, breakdown=follow_type. Instagram does not reveal individual users.',
         metrics
       })}><title>${escapeHtml(label)}</title></rect>
@@ -3581,17 +3766,17 @@ function renderFollowerMovementChart(series) {
     return { point, x, y, value };
   });
   const linePoints = linePointModels.map((model) => `${model.x.toFixed(1)},${model.y.toFixed(1)}`).join(' ');
-  const totalDots = linePointModels.map(({ point, x, y, value }) => `<circle class="fg-point chart-click" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.4" role="button" tabindex="0" aria-label="${escapeAttribute(`${shortDate(point.date)}: ${formatNumber(value)} estimated followers`)}" ${insightAttrs({
+  const totalDots = linePointModels.map(({ point, x, y, value }) => `<circle class="fg-point chart-click" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.4" role="button" tabindex="0" aria-label="${escapeAttribute(`${bucketLabel(point)}: ${formatNumber(value)} estimated followers`)}" ${insightAttrs({
     id: `followers-total-${point.date}`,
-    title: `Estimated followers on ${shortDate(point.date)}`,
+    title: `Estimated followers ${unit === 'day' ? 'on' : 'at the end of'} ${bucketLabel(point)}`,
     subtitle: 'Estimated historical follower total',
     source: 'Instagram Graph API gives current followers and daily follower movement. Historical totals are estimated backward from current followers using daily net change.',
     metrics: followerPointMetrics(point)
-  })}><title>${escapeHtml(`${shortDate(point.date)}: ${formatNumber(value)} estimated followers`)}</title></circle>`).join('');
+  })}><title>${escapeHtml(`${bucketLabel(point)}: ${formatNumber(value)} estimated followers`)}</title></circle>`).join('');
 
   const labelEvery = Math.max(1, Math.ceil(series.length / 6));
   const labels = series.map((point, index) => (index === 0 || index === series.length - 1 || index % labelEvery === 0)
-    ? `<text class="chart-label" x="${(padding.left + index * slot + slot / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle">${escapeHtml(shortDate(point.date))}</text>`
+    ? `<text class="chart-label" x="${(padding.left + index * slot + slot / 2).toFixed(1)}" y="${height - 10}" text-anchor="middle">${escapeHtml(bucketLabel(point))}</text>`
     : '').join('');
 
   return `
@@ -3633,16 +3818,19 @@ function followerDateBounds(series) {
 }
 
 function activeFollowerRange(series) {
-  const bounds = followerDateBounds(series);
-  if (!bounds) return null;
   if (state.followerRange?.start && state.followerRange?.end) {
     return { start: startOfDay(parseKey(state.followerRange.start)), end: startOfDay(parseKey(state.followerRange.end)) };
   }
-  return { start: bounds.min, end: bounds.max };
+  const bounds = followerDateBounds(series);
+  return allAvailableDates() || (bounds && { start: bounds.min, end: bounds.max });
 }
 
-function followerRangeStats(series) {
-  const week = series.slice(-7);
+// How many of the latest buckets the "recent" chip covers: a week of days, a month of weeks,
+// a quarter of months.
+const RECENT_BUCKETS = { day: 7, week: 4, month: 3 };
+
+function followerRangeStats(series, unit = 'day') {
+  const week = series.slice(-RECENT_BUCKETS[unit]);
   const totalGained = series.reduce((sum, point) => sum + metricNumber(point.gained, 0), 0);
   const totalLost = series.reduce((sum, point) => sum + metricNumber(point.lost, 0), 0);
   return {
@@ -3663,7 +3851,7 @@ function updateFollowerRangeLabel(range) {
     return;
   }
   els.followerRangeLabel.textContent = withCompareSuffix(state.followerRange?.start
-    ? `${shortDate(dayKey(range.start))} - ${shortDate(dayKey(range.end))}`
+    ? spanLabel(dayKey(range.start), dayKey(range.end))
     : 'All available', state.followerCompareRange);
 }
 
@@ -4596,10 +4784,16 @@ function relativeDate(value) {
 }
 
 function shortDate(value) {
+  const text = String(value || '');
+  // Monthly buckets are keyed "YYYY-MM". Anything else that won't parse is shown as-is:
+  // an Invalid Date makes Intl throw, and one bad label used to blank a whole chart.
+  if (/^\d{4}-\d{2}$/.test(text)) return reachMonthLabel(text);
+  const date = new Date(`${text}T00:00:00`);
+  if (!Number.isFinite(date.getTime())) return text;
   return new Intl.DateTimeFormat('en', {
     month: 'short',
     day: 'numeric'
-  }).format(new Date(`${value}T00:00:00`));
+  }).format(date);
 }
 
 function reachMonthLabel(value) {
