@@ -213,6 +213,36 @@ function rangeUnit(resolved) {
 
 const UNIT_ADJECTIVE = { day: 'Daily', week: 'Weekly', month: 'Monthly' };
 
+// The bucket size the server picks for a span - mirrors RANGE_GRANULARITIES in server.mjs.
+function naturalGranularity(range) {
+  const days = Math.round((parseKey(range.end) - parseKey(range.start)) / 86400000) + 1;
+  return days <= 31 ? 'day' : (days <= 182 ? 'week' : 'month');
+}
+
+// Two compared ranges share the coarser of their sizes, so bar N of A and bar N of B are the
+// same length of time. Ranges of different lengths used to be squeezed into equal slices,
+// which quietly added two weeks into some bars.
+function sharedGranularity(a, b) {
+  const order = ['day', 'week', 'month'];
+  return order[Math.max(order.indexOf(naturalGranularity(a)), order.indexOf(naturalGranularity(b)))];
+}
+
+// Two periods read in time order: the change from the earlier one to the later one,
+// whichever of A and B that is. -52.7% for "A vs B" read as a fall when A was the earlier
+// half and views had in fact doubled. Equal starts treat A as the later ("current") one.
+function periodChange(aValue, bValue, aRange, bRange) {
+  const aEarlier = Boolean(aRange?.start && bRange?.start && aRange.start < bRange.start);
+  const [from, to] = aEarlier ? [aValue, bValue] : [bValue, aValue];
+  return {
+    pct: from === 0 ? null : ((to - from) / Math.abs(from)) * 100,
+    diff: to - from,
+    rising: to > from,
+    flat: to === from,
+    // "A 125K → B 264K": both values, earlier first.
+    path: (format) => (aEarlier ? `A ${format(aValue)} → B ${format(bValue)}` : `B ${format(bValue)} → A ${format(aValue)}`)
+  };
+}
+
 // Meta keeps each account metric for a different time - on live accounts in Dec 2026, reach
 // went back the full 2 years but views and interactions only to Aug 2025 and accounts
 // engaged to May 2026 - and returns 0, not an error, for what it no longer holds. In a
@@ -329,9 +359,17 @@ const RANGE_PANELS = {
 // One percentage-change badge shared by every panel that compares two windows.
 // `invert` is for costs (CPC, CPM, cost per result): a rise is bad news, so the colour
 // flips while the signed percentage stays truthful.
-function deltaBadge(current, previous, invert = false, format = compactNumber) {
+// With `ranges` ({ a, b }) the badge reads in time order - the change from the earlier
+// range to the later one - and says which way ("+111.3% · A 125K → B 264K"). Without ranges
+// (gender timeframes, which aren't dated) it stays "A vs B".
+function deltaBadge(current, previous, invert = false, format = compactNumber, ranges = null) {
   const a = metricNumber(current, 0);
   const b = metricNumber(previous, 0);
+  if (ranges) {
+    const change = periodChange(a, b, ranges.a, ranges.b);
+    const cls = change.flat ? 'flat' : ((change.rising !== invert) ? 'up' : 'down');
+    return `<em class="delta-badge ${cls}">${escapeHtml(`${pctText(change.pct)} · ${change.path(format)}`)}</em>`;
+  }
   const direction = a === b ? 'flat' : (a > b ? 'up' : 'down');
   const cls = invert && direction !== 'flat' ? (direction === 'up' ? 'down' : 'up') : direction;
   const pct = b === 0 ? null : ((a - b) / Math.abs(b)) * 100;
@@ -587,14 +625,16 @@ function localCoversRange(keys, range) {
 }
 
 // Fetch a historical range once and memoise it. `onDone` re-renders when it lands.
-function requestRangeData(kind, range, onDone) {
-  const cacheKey = `${kind}:${range.start}:${range.end}`;
+function requestRangeData(kind, range, onDone, granularity = '') {
+  // The end date stays last in the key: Sync now matches on it to drop ranges ending today.
+  const cacheKey = `${kind}:${granularity}:${range.start}:${range.end}`;
   const cached = state.rangeData.get(cacheKey);
   if (cached) return cached;
 
   const entry = { status: 'loading', range };
   state.rangeData.set(cacheKey, entry);
-  fetchJson(withAccount(`/api/insights/range?kind=${kind}&since=${range.start}&until=${range.end}`))
+  const shared = granularity ? `&granularity=${granularity}` : '';
+  fetchJson(withAccount(`/api/insights/range?kind=${kind}&since=${range.start}&until=${range.end}${shared}`))
     .then((payload) => {
       state.rangeData.set(cacheKey, payload.available
         ? { status: 'ready', range, payload }
@@ -609,12 +649,14 @@ function requestRangeData(kind, range, onDone) {
 
 // Resolve a range to chart points: straight from the local series when it covers the
 // range, otherwise from the on-demand endpoint.
-function resolveRangePoints(panelKey, range, localPoints, onDone) {
+// `granularity` is the bucket size a comparison wants both ranges in. Preloaded data is
+// daily, so it is only used when that's what is wanted.
+function resolveRangePoints(panelKey, range, localPoints, onDone, granularity = '') {
   const panel = RANGE_PANELS[panelKey];
   const bounded = normalizedRange(range);
   if (!bounded) return { status: 'empty', points: [] };
 
-  if (localCoversRange(localPoints.map((point) => point.key), bounded)) {
+  if ((!granularity || granularity === 'day') && localCoversRange(localPoints.map((point) => point.key), bounded)) {
     return {
       status: 'ready',
       granularity: 'day',
@@ -625,11 +667,12 @@ function resolveRangePoints(panelKey, range, localPoints, onDone) {
     };
   }
 
-  const entry = requestRangeData(panel.kind, bounded, onDone);
+  const entry = requestRangeData(panel.kind, bounded, onDone, granularity);
   if (entry.status !== 'ready') return { ...entry, points: [] };
   const mapBucket = panel.mapBucket || ((bucket) => ({
     key: bucket.key,
     label: bucket.label,
+    startDate: bucket.startDate,
     metrics: bucket.metrics || {},
     byProduct: bucket.byProduct || {},
     value: metricNumber(bucket.metrics?.reach, 0),
@@ -656,31 +699,40 @@ function rangeStatusHtml(resolved, range) {
   return '<div class="chart-empty">No data in this date range</div>';
 }
 
-function granularityNote(resolved) {
-  if (!resolved || resolved.local || resolved.status !== 'ready') return '';
-  const word = { day: 'daily', week: 'weekly', month: 'monthly' }[resolved.granularity] || 'bucketed';
-  return ` Older ranges are fetched live from Instagram at ${word} resolution.`;
+// One sentence under a comparison chart: what each pair of bars is and where the headline
+// numbers come from. (It used to repeat "Older ranges are fetched live..." once per range.)
+function compareNote(unit, resolvedA, resolvedB) {
+  const fetched = !resolvedA?.local || !resolvedB?.local;
+  return `Each pair of bars is one ${unit} of range A beside the matching ${unit} of range B${fetched ? ', fetched live from Instagram' : ''}. `
+    + 'The changes above are Meta\'s own totals for each whole range, read from the earlier range to the later one.';
 }
 
-// Totals + percentage change between the two selected ranges.
-function compareDeltaRow(primary, compare, metrics, primaryRange, compareRange) {
-  const sum = (points, read) => points.reduce((total, point) => total + metricNumber(read(point), 0), 0);
+function compareSource(resolved, unit, localSource) {
+  return resolved?.local
+    ? localSource
+    : `Graph API /insights metric_type=total_value over each ${unit}. Each value is Meta's own total for that ${unit}.`;
+}
+
+
+// Headline numbers for two ranges. They come from Meta's own whole-range totals (kind=totals),
+// never from buckets added up: reach counts unique people, so summing weekly reach counted
+// anyone reached in several weeks several times. The change reads in time order.
+function compareDeltaRow(aTotals, bTotals, metrics, primaryRange, compareRange) {
   const cells = metrics.map((metric) => {
-    const read = metric.read || ((point) => point.metrics?.[metric.key]);
-    const a = sum(primary, read);
-    const b = sum(compare, read);
-    const pct = b === 0 ? null : ((a - b) / Math.abs(b)) * 100;
+    const a = metricNumber(aTotals?.[metric.key], 0);
+    const b = metricNumber(bTotals?.[metric.key], 0);
+    const change = periodChange(a, b, primaryRange, compareRange);
     // A total that Meta only partly reported isn't comparable - no percentage for it.
-    const cls = metric.partial || a === b ? 'flat' : (a > b ? 'up' : 'down');
-    const pctText = metric.partial
-      ? 'not fully reported'
-      : (pct === null ? 'n/a' : `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`);
+    const cls = metric.partial || change.flat ? 'flat' : (change.rising ? 'up' : 'down');
+    const headline = metric.partial ? 'Not comparable' : pctText(change.pct);
+    const detail = metric.partial
+      ? `A ${compactNumber(a)} · B ${compactNumber(b)} · not fully reported`
+      : change.path(compactNumber);
     return `
       <div class="cmp-cell ${cls}">
         <span class="cmp-metric">${escapeHtml(metric.label)}</span>
-        <strong>${compactNumber(a)}</strong>
-        <span class="cmp-prev">vs ${compactNumber(b)}</span>
-        <span class="cmp-pct">${escapeHtml(pctText)}</span>
+        <strong class="cmp-pct">${escapeHtml(headline)}</strong>
+        <span class="cmp-prev">${escapeHtml(detail)}</span>
       </div>`;
   }).join('');
   return `
@@ -693,36 +745,29 @@ function compareDeltaRow(primary, compare, metrics, primaryRange, compareRange) 
     </div>`;
 }
 
-// Fold a series into `count` contiguous buckets, summing as it goes. Two ranges are
-// compared by position, so a 90-bucket daily range against a 13-bucket weekly one has to
-// be levelled first - otherwise the shorter series bunches up at the left and reads as if
-// the data ran out.
-function resampleSeries(series, count) {
-  if (series.length <= count) return series;
-  return Array.from({ length: count }, (_, index) => {
-    const start = Math.floor((index * series.length) / count);
-    const end = Math.max(Math.floor(((index + 1) * series.length) / count), start + 1);
-    const slice = series.slice(start, end);
-    return {
-      key: slice[0].key,
-      label: slice.length > 1 ? `${slice[0].label} - ${slice[slice.length - 1].label}` : slice[0].label,
-      value: slice.reduce((sum, point) => sum + point.value, 0)
-    };
-  });
+// A bucket's short axis label: "Mar 9" for a day or week, "Mar 2026" for a month. Long
+// labels like "Wk of Apr 20 - Wk of Apr 27" ran into each other.
+function axisLabel(point) {
+  const key = String(point.key || point.date || '');
+  // A week is keyed by its Monday, but the first one only counts from the range start
+  // (Jan 1, not "Dec 29"), so label it with the day it really starts.
+  return /^\d{4}-\d{2}$/.test(key) ? reachMonthLabel(key) : shortDate(point.startDate || key);
 }
 
-// Two ranges rarely have the same number of buckets, so both are levelled to the coarser
-// count and aligned by position: the first slice of A against the first slice of B.
+// Two ranges side by side: bucket N of A next to bucket N of B. Callers fetch both at the
+// same bucket size (sharedGranularity), so every pair covers the same length of time - no
+// merging buckets to make the counts match. When one range is longer, its extra buckets
+// stand alone at the end and the note says so.
 function renderComparisonBars(rawPrimary, rawCompare, options) {
   const toValues = (series) => series.map((point) => ({
     key: point.key,
     label: point.label,
+    axis: axisLabel(point),
     value: metricNumber(options.read(point), 0)
   }));
-  const slots = Math.min(rawPrimary.length, rawCompare.length) || Math.max(rawPrimary.length, rawCompare.length);
-  const primary = resampleSeries(toValues(rawPrimary), slots);
-  const compare = resampleSeries(toValues(rawCompare), slots);
-  const levelled = primary.length !== rawPrimary.length || compare.length !== rawCompare.length;
+  const primary = toValues(rawPrimary);
+  const compare = toValues(rawCompare);
+  const slots = Math.max(primary.length, compare.length, 1);
 
   const width = 860;
   const height = 292;
@@ -739,6 +784,8 @@ function renderComparisonBars(rawPrimary, rawCompare, options) {
 
   const bar = (point, slotIndex, seriesIndex, seriesLabel, rangeLabel) => {
     if (!point) return '';
+    // Where Meta reported nothing, draw nothing - a 0-height bar would read as "none".
+    if ((seriesIndex === 0 ? options.missingA : options.missingB)?.(slotIndex)) return '';
     const value = point.value;
     const barHeight = Math.max(value > 0 ? 2 : 0, (value / maxValue) * innerHeight);
     const x = padding.left + slotIndex * slot + (slot - groupWidth) / 2 + seriesIndex * (barWidth + gap);
@@ -765,16 +812,24 @@ function renderComparisonBars(rawPrimary, rawCompare, options) {
     `;
   }).join('');
 
-  const labelEvery = Math.max(1, Math.ceil(slots / 8));
-  const labels = Array.from({ length: slots }, (_, index) => {
-    if (index !== 0 && index !== slots - 1 && index % labelEvery !== 0) return '';
-    const a = primary[index]?.label || '';
-    const b = compare[index]?.label || '';
-    const x = padding.left + index * slot + slot / 2;
+  // As many labels as fit (about 70px each), on a regular cadence. The first is anchored to
+  // the left and the last to the right so neither is cut off at the edge.
+  const labelEvery = Math.max(1, Math.ceil(slots / Math.floor(innerWidth / 70)));
+  const labelled = Array.from({ length: slots }, (_, index) => index).filter((index) => index % labelEvery === 0);
+  const labels = labelled.map((index, position) => {
+    const isFirst = position === 0;
+    const isLast = position === labelled.length - 1 && labelled.length > 1;
+    const anchor = isFirst ? 'start' : (isLast ? 'end' : 'middle');
+    const x = isFirst ? padding.left + index * slot : (isLast ? padding.left + (index + 1) * slot : padding.left + index * slot + slot / 2);
     return `
-      <text class="chart-label" x="${x}" y="${height - 24}" text-anchor="middle">${escapeHtml(a)}</text>
-      <text class="chart-label cmp-b-label" x="${x}" y="${height - 12}" text-anchor="middle">${escapeHtml(b)}</text>`;
+      <text class="chart-label" x="${x.toFixed(1)}" y="${height - 24}" text-anchor="${anchor}">${escapeHtml(primary[index]?.axis || '')}</text>
+      <text class="chart-label cmp-b-label" x="${x.toFixed(1)}" y="${height - 12}" text-anchor="${anchor}">${escapeHtml(compare[index]?.axis || '')}</text>`;
   }).join('');
+
+  const unit = options.unit || 'bucket';
+  const lengthNote = compare.length && primary.length !== compare.length
+    ? ` Range A has ${primary.length} ${unit}s and range B has ${compare.length}, so the last ${Math.abs(primary.length - compare.length)} stand alone.`
+    : '';
 
   return `
     <svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeAttribute(options.ariaLabel)}">
@@ -783,7 +838,7 @@ function renderComparisonBars(rawPrimary, rawCompare, options) {
       ${labels}
       <text class="chart-axis-label" x="16" y="${padding.top + innerHeight / 2}" text-anchor="middle" transform="rotate(-90 16 ${padding.top + innerHeight / 2})">${escapeHtml(options.metricLabel)}</text>
     </svg>
-    <p class="chart-note">${escapeHtml(options.note + (levelled ? ` Both periods are grouped into ${slots} equal slices so the bars line up; the totals above stay exact.` : ''))}</p>`;
+    <p class="chart-note">${escapeHtml(options.note + lengthNote)}</p>`;
 }
 
 init();
@@ -1050,8 +1105,10 @@ function renderAds() {
 
   const primaryRange = normalizedRange(state.adsRange) || defaultAdsRange();
   const compareRange = normalizedRange(state.adsCompareRange);
-  const primary = requestRangeData('ads', primaryRange, renderAds);
-  const compare = compareRange ? requestRangeData('ads', compareRange, renderAds) : null;
+  const shared = compareRange ? sharedGranularity(primaryRange, compareRange) : '';
+  const primary = requestRangeData('ads', primaryRange, renderAds, shared);
+  const compare = compareRange ? requestRangeData('ads', compareRange, renderAds, shared) : null;
+  const ranges = compareRange ? { a: primaryRange, b: compareRange } : null;
   if (primary.status !== 'ready') {
     els.adsBody.innerHTML = rangeStatusHtml(primary, primaryRange);
     return;
@@ -1071,11 +1128,11 @@ function renderAds() {
   const currency = a.currency || b?.currency || '';
   els.adsBody.innerHTML = [
     b ? `<p class="ai-compare-head">${escapeHtml(rangeSpanLabel(primaryRange))} <span>vs</span> ${escapeHtml(rangeSpanLabel(compareRange))}</p>` : '',
-    adsKpiTiles(a, b, currency),
-    adsResultTiles(a, b, currency),
+    adsKpiTiles(a, b, currency, ranges),
+    adsResultTiles(a, b, currency, ranges),
     adsSpendChart(a, b, primaryRange, compareRange, currency),
     adsPlacementSplit(a, currency),
-    adsCampaignTable(a, b, currency),
+    adsCampaignTable(a, b, currency, ranges),
     `<p class="panel-footnote">${escapeHtml(adsFootnote(a))}</p>`
   ].join('');
 }
@@ -1096,12 +1153,12 @@ function adsNotEnabledHtml() {
     </div>`;
 }
 
-function adsTile({ label, value, prev, main, sub, invert = false, format }) {
-  const delta = prev === undefined || prev === null ? '' : deltaBadge(value, prev, invert, format);
+function adsTile({ label, value, prev, main, sub, invert = false, format, ranges }) {
+  const delta = prev === undefined || prev === null ? '' : deltaBadge(value, prev, invert, format, ranges);
   return `<div class="ai-tile"><span>${escapeHtml(label)}</span><strong>${escapeHtml(main)}</strong><small>${escapeHtml(sub)}</small>${delta}</div>`;
 }
 
-function adsKpiTiles(a, b, currency) {
+function adsKpiTiles(a, b, currency, ranges = null) {
   const t = a.totals;
   const p = b?.totals;
   const money = (value) => adsMoney(value, currency);
@@ -1115,20 +1172,20 @@ function adsKpiTiles(a, b, currency) {
     { label: 'CTR', value: t.ctr, prev: p?.ctr, main: fixed(2, '%')(t.ctr), sub: 'clicks per impression', format: fixed(2, '%') },
     { label: 'CPC', value: t.cpc, prev: p?.cpc, main: money(t.cpc), sub: 'cost per click', invert: true, format: money },
     { label: 'CPM', value: t.cpm, prev: p?.cpm, main: money(t.cpm), sub: 'cost per 1,000 impressions', invert: true, format: money }
-  ].map(adsTile).join('')}</div>`;
+  ].map((tile) => adsTile({ ...tile, ranges })).join('')}</div>`;
 }
 
 // What the ads achieved, by Meta's own action types - no invented "results" number.
-function adsResultTiles(a, b, currency) {
+function adsResultTiles(a, b, currency, ranges = null) {
   if (!a.actions.length) return '';
   const previous = new Map((b?.actions || []).map((action) => [action.type, action]));
   const money = (value) => adsMoney(value, currency);
   const tiles = a.actions.slice(0, 4).map((action) => {
     const prev = b ? previous.get(action.type) : null;
     const cost = action.costPer === null ? 'cost not reported' : `${money(action.costPer)} each`;
-    const countDelta = b ? deltaBadge(action.value, prev?.value ?? 0) : '';
+    const countDelta = b ? deltaBadge(action.value, prev?.value ?? 0, false, compactNumber, ranges) : '';
     const costDelta = prev && action.costPer !== null && prev.costPer !== null
-      ? deltaBadge(action.costPer, prev.costPer, true, money)
+      ? deltaBadge(action.costPer, prev.costPer, true, money, ranges)
       : '';
     return `<div class="ai-tile"><span>${escapeHtml(action.label)}</span><strong>${escapeHtml(compactNumber(action.value))}</strong><small>${escapeHtml(cost)}</small>${countDelta}${costDelta}</div>`;
   });
@@ -1141,6 +1198,7 @@ function adsSpendChart(a, b, primaryRange, compareRange, currency) {
   return `<p class="ads-subhead">Spend by ${unit}</p>${renderComparisonBars(a.series, b ? b.series : [], {
     read: (point) => point.metrics.spend,
     metricLabel: currency ? `Spend (${currency})` : 'Spend',
+    unit,
     primaryName: b ? 'Range A' : 'Spend',
     primaryLabel: rangeSpanLabel(primaryRange),
     compareLabel: compareRange ? rangeSpanLabel(compareRange) : '',
@@ -1188,13 +1246,13 @@ function adsPlacementSplit(a, currency) {
     </div>${positions}`;
 }
 
-function adsCampaignTable(a, b, currency) {
+function adsCampaignTable(a, b, currency, ranges = null) {
   if (!a.campaigns.length) return '';
   const previous = new Map((b?.campaigns || []).map((campaign) => [campaign.id, campaign]));
   const money = (value) => adsMoney(value, currency);
   const rows = a.campaigns.map((campaign) => {
     const prev = previous.get(campaign.id);
-    const change = !b ? '' : (prev ? deltaBadge(campaign.spend, prev.spend, false, money) : '<em class="delta-badge flat">new</em>');
+    const change = !b ? '' : (prev ? deltaBadge(campaign.spend, prev.spend, false, money, ranges) : '<em class="delta-badge flat">new</em>');
     const top = campaign.topAction
       ? `${compactNumber(campaign.topAction.value)} ${campaign.topAction.label.toLowerCase()}${campaign.topAction.costPer === null ? '' : ` · ${money(campaign.topAction.costPer)} each`}`
       : '—';
@@ -1970,27 +2028,31 @@ function renderTrendChart(content) {
 
   const primaryRange = normalizedRange(state.performanceRange)
     || (range ? { start: dayKey(range.start), end: dayKey(range.end) } : null);
-  const resolved = resolveRangePoints('performance', primaryRange, source.points, renderCharts);
   const compareRange = normalizedRange(state.performanceCompareRange);
+  // Comparing: both ranges in the same bucket size, plus Meta's own totals for each.
+  const shared = compareRange && primaryRange ? sharedGranularity(primaryRange, compareRange) : '';
+  const resolved = resolveRangePoints('performance', primaryRange, source.points, renderCharts, shared);
   const resolvedCompare = compareRange
-    ? resolveRangePoints('performance', compareRange, source.points, renderCharts)
+    ? resolveRangePoints('performance', compareRange, source.points, renderCharts, shared)
     : null;
+  const totalsA = compareRange ? requestRangeData('totals', primaryRange, renderCharts) : null;
+  const totalsB = compareRange ? requestRangeData('totals', compareRange, renderCharts) : null;
+  // The caption names what was picked, not the first and last bucket - a week bucket starts
+  // on its Monday, which put "Dec 29, 2025" over a range that begins on Jan 1.
+  const caption = compareRange ? `${rangeSpanLabel(primaryRange)} vs ${rangeSpanLabel(compareRange)}` : '';
 
-  if (resolved.status !== 'ready') {
-    setPanelDates(els.trendChart, rangeSpanLabel(primaryRange));
-    els.trendChart.innerHTML = rangeStatusHtml(resolved, primaryRange);
-    return;
-  }
-  if (resolvedCompare && resolvedCompare.status !== 'ready') {
-    setPanelDates(els.trendChart, rangeSpanLabel(primaryRange));
-    els.trendChart.innerHTML = rangeStatusHtml(resolvedCompare, compareRange);
-    return;
+  for (const [entry, entryRange] of [[resolved, primaryRange], [resolvedCompare, compareRange], [totalsA, primaryRange], [totalsB, compareRange]]) {
+    if (entry && entry.status !== 'ready') {
+      setPanelDates(els.trendChart, caption || rangeSpanLabel(primaryRange));
+      els.trendChart.innerHTML = rangeStatusHtml(entry, entryRange);
+      return;
+    }
   }
 
   const points = resolved.points;
   const unit = rangeUnit(resolved);
   if (els.trendTitle) els.trendTitle.textContent = `${UNIT_ADJECTIVE[unit]} account performance`;
-  setPanelDates(els.trendChart, points.length ? spanLabel(points[0].key, points[points.length - 1].key) : '');
+  setPanelDates(els.trendChart, caption || (points.length ? spanLabel(points[0].key, points[points.length - 1].key) : ''));
 
   if (!points.length || !points.some((point) => trendMetricConfigs().some((metric) => metricValue(point, metric.key) > 0))) {
     els.trendChart.innerHTML = '<div class="chart-empty">No account performance in this date range</div>';
@@ -2003,15 +2065,18 @@ function renderTrendChart(content) {
     const coverageB = metricCoverage(resolvedCompare.points, resolvedCompare.local);
     const compared = trendMetricConfigs().map((metric) => ({ ...metric, partial: Boolean(coverageA[metric.key] || coverageB[metric.key]) }));
     const partialNote = coverageNote({ ...coverageB, ...coverageA }, compared.filter((m) => m.partial).map((m) => m.key));
-    els.trendChart.innerHTML = compareDeltaRow(points, resolvedCompare.points, compared, primaryRange, compareRange)
+    els.trendChart.innerHTML = compareDeltaRow(totalsA.payload.totals, totalsB.payload.totals, compared, primaryRange, compareRange)
       + renderComparisonBars(points, resolvedCompare.points, {
         read: (point) => metricValue(point, active.key),
+        missingA: (index) => isUnreported(coverageA, active.key, index, points[index]),
+        missingB: (index) => isUnreported(coverageB, active.key, index, resolvedCompare.points[index]),
         metricLabel: active.label,
+        unit,
         primaryLabel: rangeSpanLabel(primaryRange),
         compareLabel: rangeSpanLabel(compareRange),
         ariaLabel: `${active.label}: range A against range B`,
-        source: source.source,
-        note: `Comparing ${rangeSpanLabel(primaryRange)} against ${rangeSpanLabel(compareRange)}, aligned bucket by bucket.${granularityNote(resolved)}${granularityNote(resolvedCompare)}${partialNote}`
+        source: compareSource(resolved, unit, source.source),
+        note: compareNote(unit, resolved, resolvedCompare) + partialNote
       });
     return;
   }
@@ -2675,30 +2740,35 @@ function renderAccountDailyReachChart(content) {
   }
 
   const primaryRange = normalizedRange(state.reachRange) || { start: dayKey(range.start), end: dayKey(range.end) };
-  const resolved = resolveRangePoints('reach', primaryRange, source.points, renderCharts);
   const compareRange = normalizedRange(state.reachCompareRange);
-  const resolvedCompare = compareRange ? resolveRangePoints('reach', compareRange, source.points, renderCharts) : null;
+  // Comparing: same bucket size for both, and Meta's unique-reach total for each range -
+  // weekly reach added up counts anyone reached in several weeks several times.
+  const shared = compareRange ? sharedGranularity(primaryRange, compareRange) : '';
+  const resolved = resolveRangePoints('reach', primaryRange, source.points, renderCharts, shared);
+  const resolvedCompare = compareRange ? resolveRangePoints('reach', compareRange, source.points, renderCharts, shared) : null;
+  const totalsA = compareRange ? requestRangeData('totals', primaryRange, renderCharts) : null;
+  const totalsB = compareRange ? requestRangeData('totals', compareRange, renderCharts) : null;
 
-  if (resolved.status !== 'ready') {
-    els.reachChart.innerHTML = rangeStatusHtml(resolved, primaryRange);
-    return;
-  }
-  if (resolvedCompare && resolvedCompare.status !== 'ready') {
-    els.reachChart.innerHTML = rangeStatusHtml(resolvedCompare, compareRange);
-    return;
+  for (const [entry, entryRange] of [[resolved, primaryRange], [resolvedCompare, compareRange], [totalsA, primaryRange], [totalsB, compareRange]]) {
+    if (entry && entry.status !== 'ready') {
+      els.reachChart.innerHTML = rangeStatusHtml(entry, entryRange);
+      return;
+    }
   }
 
-  const reachMetric = [{ key: 'reach', label: 'Reach', read: (point) => point.value }];
   if (resolvedCompare && resolvedCompare.points.length) {
-    els.reachChart.innerHTML = compareDeltaRow(resolved.points, resolvedCompare.points, reachMetric, primaryRange, compareRange)
+    const unit = rangeUnit(resolved);
+    if (els.reachTitle) els.reachTitle.textContent = `Reach by ${unit}`;
+    els.reachChart.innerHTML = compareDeltaRow(totalsA.payload.totals, totalsB.payload.totals, [{ key: 'reach', label: 'Reach' }], primaryRange, compareRange)
       + renderComparisonBars(resolved.points, resolvedCompare.points, {
         read: (point) => metricNumber(point.value, 0),
         metricLabel: 'Reach',
+        unit,
         primaryLabel: rangeSpanLabel(primaryRange),
         compareLabel: rangeSpanLabel(compareRange),
         ariaLabel: 'Reach: range A against range B',
-        source: source.source,
-        note: `Comparing ${rangeSpanLabel(primaryRange)} against ${rangeSpanLabel(compareRange)}, aligned bucket by bucket.${granularityNote(resolved)}${granularityNote(resolvedCompare)}`
+        source: compareSource(resolved, unit, source.source),
+        note: compareNote(unit, resolved, resolvedCompare)
       });
     return;
   }
@@ -3397,6 +3467,12 @@ function renderAccountInsights() {
     coverageB = metricCoverage(entry.payload.series);
   }
   const coverageKey = { views: 'views', total_interactions: 'interactions', accounts_engaged: 'accountsEngaged', profile_views: 'profileViews' };
+  // Range A's dates, so a comparison can read in time order: the picked range, else the
+  // preset window ("last_30_days" = the 30 days to today, "all_time" = Meta's 728).
+  const presetDays = selected === 'all_time' ? 728 : Number((/^last_(\d+)_days$/.exec(selected || '') || [])[1] || 0);
+  const rangeA = customRange || (presetDays
+    ? { start: dayKey(new Date(Date.now() - (presetDays - 1) * 86400000)), end: dayKey(new Date()) }
+    : null);
 
   const tiles = [
     ['Views', 'views'],
@@ -3420,7 +3496,7 @@ function renderAccountInsights() {
         const small = gapA
           ? (gapA.fromKey ? `reported from ${bucketStartLabel(gapA.fromKey)} only` : 'not reported for this range')
           : formatNumber(value);
-        const delta = !compareTotals ? '' : (partial ? '<em class="delta-badge flat">not fully reported</em>' : deltaBadge(value, compareTotals[key]));
+        const delta = !compareTotals ? '' : (partial ? '<em class="delta-badge flat">not fully reported</em>' : deltaBadge(value, compareTotals[key], false, compactNumber, { a: rangeA, b: compareRange }));
         return `<div class="ai-tile"><span>${escapeHtml(label)}</span><strong>${escapeHtml(main)}</strong><small>${escapeHtml(small)}</small>${delta}</div>`;
       }).join('')}</div>`
     : '<p class="gx-missing">No windowed totals returned for this account.</p>';
@@ -3525,65 +3601,43 @@ function followerRangeSummary(series) {
   };
 }
 
-function pctChange(current, previous) {
-  if (!Number.isFinite(current) || !Number.isFinite(previous) || previous === 0) return null;
-  return ((current - previous) / Math.abs(previous)) * 100;
-}
-
 function pctText(pct) {
   return pct === null ? 'n/a' : `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
 }
 
-// Percentage change is only meaningful for counts that cannot go negative. Net follower
-// change can flip sign, so that one is reported as a plain difference instead.
+// Same layout as the account comparison: the headline is the change from the earlier range
+// to the later one, and the line under it shows both values in that order. Percentages only
+// for counts that can't go negative; net change is a plain difference and growth rate a gap
+// in percentage points. More unfollows is a worse outcome, so "Lost" colours the other way.
 function followerCompareCells(a, b) {
+  const ranges = { a: { start: a.startDate }, b: { start: b.startDate } };
   const rows = [
-    { label: 'Followers at end', value: a.endFollowers, prev: b.endFollowers, mode: 'pct' },
-    { label: 'Gained', value: a.gained, prev: b.gained, mode: 'pct' },
-    { label: 'Lost', value: a.lost, prev: b.lost, mode: 'pct', invert: true },
-    { label: 'Net change', value: a.net, prev: b.net, mode: 'diff' },
-    { label: 'Growth rate', value: a.growthPct, prev: b.growthPct, mode: 'points' }
+    { label: 'Followers at end', value: a.endFollowers, prev: b.endFollowers, mode: 'pct', format: formatNumber },
+    { label: 'Gained', value: a.gained, prev: b.gained, mode: 'pct', format: formatNumber },
+    { label: 'Lost', value: a.lost, prev: b.lost, mode: 'pct', format: formatNumber, invert: true },
+    { label: 'Net change', value: a.net, prev: b.net, mode: 'diff', format: signedCompact },
+    { label: 'Growth rate', value: a.growthPct, prev: b.growthPct, mode: 'points', format: pctText }
   ];
 
   return rows.map((row) => {
-    if (row.value === null || row.value === undefined) return '';
-    let main;
-    let note;
-    let direction;
-
-    if (row.mode === 'points') {
-      const diff = (row.prev === null || row.prev === undefined) ? null : row.value - row.prev;
-      main = row.value === null ? '—' : pctText(row.value);
-      note = row.prev === null || row.prev === undefined ? 'vs n/a' : `vs ${pctText(row.prev)}`;
-      direction = diff === null || diff === 0 ? 'flat' : (diff > 0 ? 'up' : 'down');
-      return cell(row.label, main, note, direction, diff === null ? '' : `${diff > 0 ? '+' : ''}${diff.toFixed(1)} pts`);
+    if (row.value === null || row.value === undefined || row.prev === null || row.prev === undefined) {
+      return cell(row.label, 'n/a', 'not available for one of the ranges', 'flat');
     }
-
-    if (row.mode === 'diff') {
-      const diff = row.value - metricNumber(row.prev, 0);
-      main = signedCompact(row.value);
-      note = `vs ${signedCompact(metricNumber(row.prev, 0))}`;
-      direction = diff === 0 ? 'flat' : (diff > 0 ? 'up' : 'down');
-      return cell(row.label, main, note, direction, `${diff > 0 ? '+' : ''}${formatNumber(diff)}`);
-    }
-
-    const pct = pctChange(row.value, metricNumber(row.prev, 0));
-    // Exact counts, not compact: "2K vs 2K" hides the difference these cells exist to show.
-    main = formatNumber(row.value);
-    note = `vs ${formatNumber(metricNumber(row.prev, 0))}`;
-    // More unfollows is a worse outcome, so the colour flips for "Lost".
-    const rising = pct !== null && pct > 0;
-    direction = pct === null || pct === 0 ? 'flat' : ((rising !== Boolean(row.invert)) ? 'up' : 'down');
-    return cell(row.label, main, note, direction, pctText(pct));
+    const change = periodChange(row.value, row.prev, ranges.a, ranges.b);
+    const sign = change.diff > 0 ? '+' : '';
+    const headline = row.mode === 'points'
+      ? `${sign}${change.diff.toFixed(1)} pts`
+      : (row.mode === 'diff' ? `${sign}${formatNumber(change.diff)}` : pctText(change.pct));
+    const direction = change.flat ? 'flat' : ((change.rising !== Boolean(row.invert)) ? 'up' : 'down');
+    return cell(row.label, headline, change.path(row.format), direction);
   }).join('');
 
-  function cell(label, main, note, direction, badge) {
+  function cell(label, headline, detail, direction) {
     return `
       <div class="cmp-cell ${direction}">
         <span class="cmp-metric">${escapeHtml(label)}</span>
-        <strong>${escapeHtml(main)}</strong>
-        <span class="cmp-prev">${escapeHtml(note)}</span>
-        <span class="cmp-pct">${escapeHtml(badge)}</span>
+        <strong class="cmp-pct">${escapeHtml(headline)}</strong>
+        <span class="cmp-prev">${escapeHtml(detail)}</span>
       </div>`;
   }
 }
@@ -4744,9 +4798,11 @@ function pluralLabel(count, singular, plural = `${singular}s`) {
 }
 
 function compactNumber(value) {
+  // One decimal under 10K and from 1M: "1.8K → 2.5K", not "2K → 2K".
+  const size = Math.abs(value || 0);
   return new Intl.NumberFormat('en', {
     notation: 'compact',
-    maximumFractionDigits: value >= 1000000 ? 1 : 0
+    maximumFractionDigits: size < 10000 || size >= 1000000 ? 1 : 0
   }).format(value || 0);
 }
 

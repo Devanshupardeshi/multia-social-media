@@ -1872,12 +1872,21 @@ input::placeholder {
   gap: 6px;
 }
 
+/* The A/B swatches live outside .chart-legend, so they need their own size, and the global
+   .legend-bar colour is !important - match it, or both swatches come out the same. */
+.cmp-legend i {
+  display: inline-block;
+  width: 18px;
+  height: 8px;
+  border-radius: 999px;
+}
+
 .legend-bar.cmp-a {
-  background: var(--ink);
+  background: var(--ink) !important;
 }
 
 .legend-bar.cmp-b {
-  background: var(--border-strong);
+  background: var(--border-strong) !important;
 }
 
 .cmp-grid {
@@ -1992,6 +2001,8 @@ input::placeholder {
 
 .ai-tile .delta-badge {
   margin-top: 2px;
+  /* "+204.6% · B 55K → A 167K" is longer than the old "vs 55K" - wrap, don't overflow. */
+  white-space: normal;
 }
 
 .gx-row.has-compare {

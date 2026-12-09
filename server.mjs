@@ -1828,12 +1828,22 @@ const rangeInsightsCache = new Map(); // `${accountId}:${kind}:${since}:${until}
 
 const utcDayKey = (date) => date.toISOString().slice(0, 10);
 
-export function rangeWindows(sinceSec, untilSec) {
+const GRANULARITY_ORDER = ['day', 'week', 'month'];
+
+// The bucket size for a span, or `atLeast` when that is coarser. A comparison asks both of
+// its ranges for the same size so their bars line up week-for-week; that may coarsen a range
+// (days -> weeks) but never refines one, since finer buckets cost more Graph calls.
+export function rangeGranularity(spanDays, atLeast = '') {
+  const natural = RANGE_GRANULARITIES.find((entry) => spanDays <= entry.maxDays).key;
+  return GRANULARITY_ORDER.indexOf(atLeast) > GRANULARITY_ORDER.indexOf(natural) ? atLeast : natural;
+}
+
+export function rangeWindows(sinceSec, untilSec, atLeast = '') {
   if (!Number.isFinite(sinceSec) || !Number.isFinite(untilSec) || sinceSec > untilSec) {
     throw new Error('Invalid range: since must be on or before until.');
   }
   const spanDays = Math.floor((untilSec - sinceSec) / 86400) + 1;
-  const granularity = RANGE_GRANULARITIES.find((entry) => spanDays <= entry.maxDays).key;
+  const granularity = rangeGranularity(spanDays, atLeast);
   const end = new Date(untilSec * 1000);
   const first = new Date(sinceSec * 1000);
 
@@ -1874,9 +1884,9 @@ function rangeBucketLabel(date, granularity) {
 // ponytail: no media_product_type breakdown for on-demand ranges - it doubles the call count
 // and the tooltip already renders "Product split: Unavailable". To add it, issue a second
 // accountTotals with breakdown: 'media_product_type' when granularity === 'day'.
-async function fetchRangeInsights(activeConfig, { since, until }) {
+async function fetchRangeInsights(activeConfig, { since, until }, atLeast = '') {
   const id = activeConfig.instagramUserId;
-  const { granularity, windows } = rangeWindows(since, until);
+  const { granularity, windows } = rangeWindows(since, until, atLeast);
 
   let firstError = '';
   const buckets = await mapLimit(windows, 4, async (window) => {
@@ -1989,10 +1999,10 @@ async function unfollowsFor(id, { since, until }, activeConfig) {
   return toNumber(parseDemographic(response.data || []).NON_FOLLOWER, 0);
 }
 
-async function fetchRangeFollowers(activeConfig, account, { since, until }) {
+async function fetchRangeFollowers(activeConfig, account, { since, until }, atLeast = '') {
   const id = activeConfig.instagramUserId;
   const nowSec = Math.floor(Date.now() / 1000);
-  const { granularity, windows } = rangeWindows(since, until);
+  const { granularity, windows } = rangeWindows(since, until, atLeast);
   const currentFollowers = toNumber(account?.followers, 0);
 
   // Meta only reports follower movement, never a historical total. The only anchor is
@@ -2159,11 +2169,13 @@ const adsNumber = (value) => {
 
 // Daily for up to ~3 months, weekly up to a year, monthly beyond - one call either way,
 // this only keeps the chart readable.
-export function adsIncrementFor(sinceKey, untilKey) {
+// `atLeast` ('week' / 'month') lets a comparison put both ranges on the same increment.
+export function adsIncrementFor(sinceKey, untilKey, atLeast = '') {
   const days = Math.round((Date.parse(`${untilKey}T00:00:00Z`) - Date.parse(`${sinceKey}T00:00:00Z`)) / 86400000) + 1;
-  if (days <= 92) return 1;
-  if (days <= 365) return 7;
-  return 'monthly';
+  const natural = days <= 92 ? 1 : (days <= 365 ? 7 : 'monthly');
+  const order = [1, 7, 'monthly'];
+  const wanted = { day: 1, week: 7, month: 'monthly' }[atLeast];
+  return wanted !== undefined && order.indexOf(wanted) > order.indexOf(natural) ? wanted : natural;
 }
 
 function adsActions(row) {
@@ -2305,14 +2317,14 @@ function adsGraphConfig(account) {
   return { accessToken, graphApiVersion: account.graphApiVersion || 'v23.0', apiMode: 'facebook' };
 }
 
-async function fetchAdsInsights(account, { sinceKey, untilKey }) {
+async function fetchAdsInsights(account, { sinceKey, untilKey }, atLeast = '') {
   const graphConfig = adsGraphConfig(account);
   if (!graphConfig) {
     return { available: false, noAds: true, reason: 'No ad account is connected to this Instagram account yet.' };
   }
   const edge = `/${account.ads.adAccountId}/insights`;
   const common = { time_range: JSON.stringify({ since: sinceKey, until: untilKey }), limit: 500 };
-  const increment = adsIncrementFor(sinceKey, untilKey);
+  const increment = adsIncrementFor(sinceKey, untilKey, atLeast);
   const actionFields = 'actions,cost_per_action_type';
 
   try {
@@ -2434,7 +2446,11 @@ async function handleRangeInsights(res, requestUrl, session) {
   }
 
   const requestedKind = requestUrl.searchParams.get('kind');
-  const kind = ['followers', 'ads'].includes(requestedKind) ? requestedKind : 'performance';
+  const kind = ['followers', 'ads', 'totals'].includes(requestedKind) ? requestedKind : 'performance';
+  // Comparisons pass the bucket size both ranges should share; anything else is ignored.
+  const atLeast = GRANULARITY_ORDER.includes(requestUrl.searchParams.get('granularity'))
+    ? requestUrl.searchParams.get('granularity')
+    : '';
   const nowSec = Math.floor(Date.now() / 1000);
   const lookbackDays = kind === 'ads' ? ADS_MAX_LOOKBACK_DAYS : RANGE_MAX_LOOKBACK_DAYS;
   const floorSec = nowSec - lookbackDays * 86400;
@@ -2455,11 +2471,11 @@ async function handleRangeInsights(res, requestUrl, session) {
   if (kind === 'ads') {
     const sinceKey = new Date(since * 1000).toISOString().slice(0, 10);
     const untilKey = new Date(until * 1000).toISOString().slice(0, 10);
-    const cacheKey = `${activeConfig.instagramUserId}:ads:${activeConfig.ads?.adAccountId || ''}:${sinceKey}:${untilKey}`;
+    const cacheKey = `${activeConfig.instagramUserId}:ads:${activeConfig.ads?.adAccountId || ''}:${sinceKey}:${untilKey}:${atLeast}`;
     const cached = rangeInsightsCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) return sendJson(res, cached.value);
     const value = {
-      ...await fetchAdsInsights(activeConfig, { sinceKey, untilKey }),
+      ...await fetchAdsInsights(activeConfig, { sinceKey, untilKey }, atLeast),
       requested: { since: start.key, until: finish.key, kind },
       clamped: since !== start.sec
     };
@@ -2478,15 +2494,26 @@ async function handleRangeInsights(res, requestUrl, session) {
     });
   }
 
-  const cacheKey = `${activeConfig.instagramUserId}:${kind}:${since}:${until}`;
+  const cacheKey = `${activeConfig.instagramUserId}:${kind}:${since}:${until}:${atLeast}`;
   const cached = rangeInsightsCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) {
     return sendJson(res, cached.value);
   }
 
-  const payload = kind === 'followers'
-    ? await fetchRangeFollowers(activeConfig, await fetchProfile(activeConfig).catch(() => ({})), { since, until })
-    : await fetchRangeInsights(activeConfig, { since, until });
+  let payload;
+  if (kind === 'totals') {
+    // Meta's own totals for the whole range in one call. Reach and accounts engaged count
+    // unique people, so they can't be added up from buckets - a person reached in ten weeks
+    // would count ten times. Comparisons take their headline numbers from here.
+    const totals = await accountTotals(activeConfig.instagramUserId, { since, until }, activeConfig).catch(() => ({}));
+    payload = Object.keys(totals).length
+      ? { available: true, totals: normalizeAccountMetrics(totals) }
+      : { available: false, reason: 'Meta returned no account totals for this date range.' };
+  } else if (kind === 'followers') {
+    payload = await fetchRangeFollowers(activeConfig, await fetchProfile(activeConfig).catch(() => ({})), { since, until }, atLeast);
+  } else {
+    payload = await fetchRangeInsights(activeConfig, { since, until }, atLeast);
+  }
 
   const value = {
     ...payload,

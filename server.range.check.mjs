@@ -5,7 +5,7 @@ process.env.VERCEL = '1';
 
 import assert from 'node:assert/strict';
 
-const { rangeWindows, anchorFollowerSeries, followerReportingWindows } = await import('./server.mjs');
+const { rangeWindows, rangeGranularity, anchorFollowerSeries, followerReportingWindows, adsIncrementFor } = await import('./server.mjs');
 
 const DAY = 86400;
 const sec = (iso) => Math.floor(Date.parse(`${iso}T00:00:00Z`) / 1000);
@@ -79,6 +79,30 @@ function assertContiguous(label, result, since, until) {
 {
   assert.throws(() => rangeWindows(sec('2026-08-31'), sec('2026-06-01')), /since must be on or before until/);
   assert.throws(() => rangeWindows(Number.NaN, sec('2026-06-01')), /Invalid range/);
+}
+
+// 7. A comparison puts both ranges on the same bucket size so bars line up week-for-week -
+//    a 181-day and a 162-day range must not end up as 27 vs 24 buckets merged unevenly.
+{
+  assert.equal(rangeGranularity(20, 'week'), 'week', 'may coarsen day -> week');
+  assert.equal(rangeGranularity(20, 'month'), 'month');
+  assert.equal(rangeGranularity(400, 'day'), 'month', 'never refines: finer buckets cost more Graph calls');
+  assert.equal(rangeGranularity(100, 'day'), 'week');
+  assert.equal(rangeGranularity(100, ''), 'week', 'no preference -> natural size');
+  assert.equal(rangeGranularity(100, 'nonsense'), 'week');
+
+  // A 20-day range asked for weeks really comes back in whole weeks, still tiling exactly.
+  const since = sec('2026-06-01');
+  const until = endOf('2026-06-20');
+  const weekly = rangeWindows(since, until, 'week');
+  assert.equal(weekly.granularity, 'week');
+  assert.equal(weekly.windows.length, 3);
+  assertContiguous('forced weekly', weekly, since, until);
+
+  // Ads increments follow the same rule.
+  assert.equal(adsIncrementFor('2026-06-01', '2026-06-20', 'week'), 7);
+  assert.equal(adsIncrementFor('2025-01-01', '2026-06-20', 'day'), 'monthly', 'ads never refined either');
+  assert.equal(adsIncrementFor('2026-06-01', '2026-06-20'), 1);
 }
 
 console.log('rangeWindows: all checks passed');
